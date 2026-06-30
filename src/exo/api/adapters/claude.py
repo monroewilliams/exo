@@ -127,6 +127,24 @@ async def claude_request_to_text_generation(
     # Convert messages to input
     input_messages: list[InputMessage] = []
     for msg in request.messages:
+        # Handle system role messages by appending to instructions
+        if msg.role == "system":
+            if isinstance(msg.content, str):
+                sys_text = msg.content
+            else:
+                sys_text = "".join(
+                    block.text for block in msg.content if isinstance(block, ClaudeTextBlock)
+                )
+            sys_text = _strip_volatile_headers(sys_text)
+            if instructions:
+                instructions = f"{instructions}\n{sys_text}"
+            else:
+                instructions = sys_text
+            chat_template_messages.append(
+                {"role": "system", "content": InputMessageContent(sys_text)}
+            )
+            continue
+
         if isinstance(msg.content, str):
             input_messages.append(
                 InputMessage(role=msg.role, content=InputMessageContent(msg.content))
