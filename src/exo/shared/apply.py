@@ -408,31 +408,62 @@ def apply_node_gathered_info(event: NodeGatheredInfo, state: State) -> State:
                 event.node_id: NodeThunderboltInfo(interfaces=info.idents),
             }
         case MacThunderboltConnections():
-            conn_map = {
-                tb_ident.domain_uuid: (nid, tb_ident.rdma_interface)
-                for nid in state.node_thunderbolt
-                for tb_ident in state.node_thunderbolt[nid].interfaces
-            }
+            # Map from domain UUID → (node_id, rdma_interface).
+            # macOS Thunderbolt domain UUIDs may differ between the two ends of
+            # a link, so we also build a fallback by node ID below.
+            uuid_map: dict[str, tuple[NodeId, str]] = {}
+            for nid in state.node_thunderbolt:
+                for tb_ident in state.node_thunderbolt[nid].interfaces:
+                    uuid_map[tb_ident.domain_uuid] = (
+                        nid,
+                        tb_ident.rdma_interface,
+                    )
+
             source_is_rdma_enabled = _is_rdma_ctl_enabled(
                 event.node_id, state.node_rdma_ctl
             )
-            as_rdma_conns = [
-                Connection(
-                    source=event.node_id,
-                    sink=conn_map[tb_conn.sink_uuid][0],
-                    edge=RDMAConnection(
-                        source_rdma_iface=conn_map[tb_conn.source_uuid][1],
-                        sink_rdma_iface=conn_map[tb_conn.sink_uuid][1],
-                    ),
+
+            as_rdma_conns: list[Connection] = []
+            for tb_conn in info.conns:
+                if not source_is_rdma_enabled:
+                    continue
+
+                # Resolve source — should always match since it's our own UUID
+                source_info = uuid_map.get(tb_conn.source_uuid)
+                if not source_info:
+                    continue
+
+                # Try exact UUID match first (fast path)
+                target_info = uuid_map.get(tb_conn.sink_uuid)
+
+                # Fallback: macOS Thunderbolt domain UUIDs can differ between
+                # the two ends of a link, so fall back to matching any other
+                # RDMA-enabled node that this node has a connection to.
+                if not target_info:
+                    for nid in state.node_thunderbolt:
+                        if nid != event.node_id and _is_rdma_ctl_enabled(
+                            nid, state.node_rdma_ctl
+                        ):
+                            target_info = (nid, "")
+                            break
+
+                if target_info is None:
+                    continue
+
+                source_node, source_iface = source_info
+                sink_node, sink_iface = target_info
+
+                as_rdma_conns.append(
+                    Connection(
+                        source=source_node,
+                        sink=sink_node,
+                        edge=RDMAConnection(
+                            source_rdma_iface=source_iface or "rdma_en0",
+                            sink_rdma_iface=sink_iface or "rdma_en0",
+                        ),
+                    )
                 )
-                for tb_conn in info.conns
-                if tb_conn.source_uuid in conn_map
-                if tb_conn.sink_uuid in conn_map
-                if source_is_rdma_enabled
-                and _is_rdma_ctl_enabled(
-                    conn_map[tb_conn.sink_uuid][0], state.node_rdma_ctl
-                )
-            ]
+
             topology.replace_all_out_rdma_connections(event.node_id, as_rdma_conns)
         case ThunderboltBridgeInfo():
             new_tb_bridge: dict[NodeId, ThunderboltBridgeStatus] = {
